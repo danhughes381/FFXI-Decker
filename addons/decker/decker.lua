@@ -1,9 +1,9 @@
--- Decker 1.50.69-dev: Settings refresh, macro details toggle and self-target recovery.
+-- Decker 1.50.70-dev: candidate native ally target confirmation handoff.
 -- Native macro calls and opt-in DirectInput keyboard hooks; no original HUD patches.
 -- CAUTION: Opt-in native FFI call may crash the FFXI process if signatures/API differ.
 addon.name = 'Decker';
 addon.author = 'Mutant X';
-addon.version = '1.50.69-dev';
+addon.version = '1.50.70-dev';
 addon.desc = 'FFXI-inspired dual-row macro HUD; validated mouse execution and opt-in keyboard controls.';
 require('common');
 local chat = require('chat');
@@ -2405,6 +2405,8 @@ function selector.end_explicit()
     selector.explicitUntil=nil; selector.inferredUntil=nil;
     state.targetHandoffUntil=0; state.targetGraceUntil=0;
     selector.macroPrompt=false;
+    selector.explicitObserved=false;
+    selector.confirmReleaseAt=nil;
 end
 function selector.begin_handoff(subtargetBefore,expectsTarget)
     -- Short grace, applied to navigation arrows/Enter only. Do not gate direct
@@ -2416,6 +2418,8 @@ function selector.begin_handoff(subtargetBefore,expectsTarget)
     selector.subtargetBefore=subtargetBefore;
     selector.macroPrompt=false;
     selector.explicitUntil=expectsTarget and (os.time()+30) or nil;
+    selector.explicitObserved=false;
+    selector.confirmReleaseAt=nil;
     selector.inferredUntil=probe and (os.time()+30) or nil;
     -- A confirmed self-target does not enter the speculative handoff or discard queued input.
     if not probe then return; end
@@ -2427,8 +2431,16 @@ function selector.handoff_active()
     local now=os.clock();
     local wall=os.time();
     if selector.explicitUntil then
-        if wall<selector.explicitUntil then return true; end
-        selector.explicitUntil=nil;
+        local prompt=selector.active();
+        local observed=prompt or (not selector.actionSupported and selector.subtargetActive);
+        if observed then selector.explicitObserved=true; end
+        -- Preserve ownership through the actual confirmation, including a retry.
+        -- Native flag clearing, not the first Enter release, ends the handoff.
+        if selector.supported and (selector.explicitObserved or selector.confirmReleaseAt) and not observed
+                and now>=(selector.confirmReleaseAt or 0) then
+            selector.end_explicit();
+        elseif wall<selector.explicitUntil then return true;
+        else selector.end_explicit(); end
     end
     local prompt=selector.active();
     -- When the host exposes both flags, protect actual native targeting even
@@ -2469,6 +2481,27 @@ function selector.active()
         return subActive and (action==true or (type(action)=='number' and action>0));
     end
     return subActive;
+end
+function selector.note_confirmation_release()
+    if not selector.explicitUntil then return; end
+    selector.active();
+    if not selector.supported then selector.end_explicit(); return; end
+    -- Leave one short settling interval for the client to process the release.
+    selector.confirmReleaseAt=os.clock()+.15;
+end
+function selector.ui_handoff()
+    -- Explicit ally selection or a verified native prompt owns the actual UI.
+    -- Do not hide the HUD for speculative generic macro grace/recast windows.
+    local handoff=selector.handoff_active();
+    local prompt=selector.active();
+    if prompt and selector.actionSupported then return true; end
+    if not handoff then return false; end
+    if selector.explicitUntil then
+        return not selector.supported or prompt or selector.subtargetActive
+            or os.clock()<(state.targetGraceUntil or 0)
+            or os.clock()<(selector.confirmReleaseAt or 0);
+    end
+    return selector.macroPrompt and prompt or false;
 end
 function selector.yield_navigation()
     state.navQueue={}; state.deferredNav={};
@@ -2549,7 +2582,7 @@ ashita.events.register('key_data','decker_custom_set_navigation',function(e)
             if not e.down then state.navCaptured[e.key]=nil; end
         else
             if not e.down and state.nativeNavHeld[e.key] and (e.key==28 or e.key==156) and selector.explicitUntil then
-                selector.end_explicit();
+                selector.note_confirmation_release();
             end
             state.nativeNavHeld[e.key]=e.down and true or nil;
         end
@@ -2632,7 +2665,7 @@ ashita.events.register('key_state','decker_custom_set_state',function(e)
                 if nowDown then ptr[key]=0; else state.navCaptured[key]=nil; end
             else
                 if not nowDown and state.nativeNavHeld[key] and (key==28 or key==156) and selector.explicitUntil then
-                    selector.end_explicit();
+                    selector.note_confirmation_release();
                 end
                 state.nativeNavHeld[key]=nowDown and true or nil;
             end
@@ -3326,6 +3359,9 @@ ashita.events.register('d3d_present','decker_draw',function()
         end
     end
     drawDeps.maybe_auto_refresh();
+    -- Temporarily release ImGui mouse/keyboard ownership while the native target
+    -- selector is active. No saved visibility/lock/auto-hide changes, no extra cast.
+    if drawDeps.selector.ui_handoff() then return; end
     if drawDeps.state.statebarEnabled and (drawDeps.state.statebarVisibility=='always' or (drawDeps.state.statebarVisibility=='navigation' and (drawDeps.state.navToggleActive or drawDeps.state.navModifierHeld)) or (drawDeps.state.statebarVisibility=='manual' and drawDeps.state.statebarAlways) or drawDeps.state.showTests) then
         local flags=drawDeps.state.statebarLocked and (ImGuiWindowFlags_NoMove or 4) or 0;
         local slots,hotkeys,job,level=drawDeps.classic.slots();
